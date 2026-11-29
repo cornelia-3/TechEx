@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageTk
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from scipy.optimize import curve_fit   # pip install scipy si absent
 
 try:
     from picamera2 import Picamera2
@@ -27,6 +28,29 @@ except ImportError:  # ordinateur sans Raspberry Pi : mode relecture seulement
 DOSSIER_SORTIE = Path(__file__).resolve().parent / "acquisitions"
 DOSSIER_LASERS_PROFS = DOSSIER_SORTIE / "calibration_lasers"
 DOSSIER_TXT_PROFS = DOSSIER_SORTIE.parent / "references_profs"
+
+# Calibration utilisée par défaut au démarrage (modifie le chemin au besoin)
+DOSSIER_CALIB_DEFAUT = DOSSIER_LASERS_PROFS
+# ex. : Path(r"C:\...\M4_Spectrometre\data\calibration_20261127")
+FICHIER_CONFIG = Path(__file__).resolve().parent / "config_spectro.json"
+
+
+def calib_memorisee():
+    """Dernier dossier de calibration utilisé, sinon le dossier par défaut."""
+    try:
+        d = Path(json.loads(FICHIER_CONFIG.read_text(encoding="utf-8"))["calibration"])
+        if d.is_dir():
+            return d
+    except (OSError, ValueError, KeyError):
+        pass
+    return DOSSIER_CALIB_DEFAUT
+
+
+def memoriser_calib(d):
+    try:
+        FICHIER_CONFIG.write_text(json.dumps({"calibration": str(d)}), encoding="utf-8")
+    except OSError:
+        pass
 
 # Ancien format (dossiers des profs sans laser.json) : dossier -> (TXT, vérification?)
 ASSOCIATIONS_LASERS = {
@@ -471,6 +495,48 @@ def repetabilite(x, ordre, ref, mes):
             for v in valeurs]
 
 
+def modele_angle(theta_deg, lbd0, n_eff):
+    s = np.sin(np.radians(theta_deg))
+    return lbd0 * np.sqrt(1 - (s / n_eff) ** 2)
+
+
+def ajuster_angle(a, c, u_stat, u_theta_deg, u_sys=0.0):
+    """Fit λ_c(θ) = λ0·√(1 − sin²θ/n²).
+
+    Si u_stat est disponible pour tous les angles : poids = u_stat ⊕ pente·u_θ.
+    Sinon (1 seule image) : poids égaux, incertitudes tirées des résidus
+    (absolute_sigma=False), sans propagation de l'incertitude sur l'angle.
+    """
+    a, c, u = (np.asarray(v, float) for v in (a, c, u_stat))
+    if len(a) < 3:
+        return None
+    ponderé = bool(np.all(np.isfinite(u)) and np.all(u > 0))
+    p0 = [c[np.argmin(np.abs(a))], 1.7]
+    bornes = ([0, 1.0], [np.inf, 10.0])
+
+    if ponderé:
+        th, ut = np.radians(a), np.radians(u_theta_deg)
+        p, sig = p0, u.copy()
+        for _ in range(5):
+            p, cov = curve_fit(modele_angle, a, c, p0=p, sigma=sig,
+                               absolute_sigma=True, bounds=bornes)
+            l0, n = p
+            s = np.sin(th)
+            dl = -l0 * s * np.cos(th) / (n**2 * np.sqrt(1 - (s / n) ** 2))
+            sig = np.hypot(u, dl * ut)
+        dof = len(a) - 2
+        chi2r = float(np.sum(((c - modele_angle(a, *p)) / sig) ** 2) / dof)
+        if chi2r > 1:
+            cov = cov * chi2r
+    else:
+        p, cov = curve_fit(modele_angle, a, c, p0=p0, absolute_sigma=False,
+                           bounds=bornes)
+        dof, chi2r = len(a) - 2, None
+
+    u_l0, u_n = np.sqrt(np.diag(cov))
+    return {"p": p, "u_l0": float(np.hypot(u_l0, u_sys)), "u_l0_stat": float(u_l0),
+            "u_n": float(u_n), "chi2r": chi2r, "dof": dof, "pondere": ponderé}
+
 class App:
     def __init__(self, root):
         self.root, self.lasers, self.occupe = root, [], False
@@ -487,7 +553,7 @@ class App:
         self.laser_nm = tk.StringVar(value="532")
         self.laser_verif = tk.BooleanVar()
         self.txt_reference = None      # (nom du TXT, texte du champ, nm numérique)
-        self.racine_calib = DOSSIER_LASERS_PROFS
+        self.racine_calib = calib_memorisee()
         self.commandes = []
 
         root.title("Spectromètre — acquisition")
@@ -663,6 +729,7 @@ class App:
         except (OSError, ValueError) as exc:
             messagebox.showerror("Calibration", str(exc), parent=self.root)
             return
+        memoriser_calib(self.racine_calib)
         self.afficher_calib(dernier)
         self.log(f"Calibration : {self.racine_calib} ({len(self.lasers)} laser(s)).")
 
@@ -760,6 +827,7 @@ class App:
             if not lasers:
                 raise ValueError("Aucun dossier laser reconnu (laser.json absent).")
             self.racine_calib, self.lasers = Path(chemin), lasers
+            memoriser_calib(self.racine_calib)
             self.afficher_calib(dernier)
             self.nb.select(2)
             self.log(f"{len(lasers)} lasers chargés depuis {chemin}.")
@@ -1050,11 +1118,9 @@ class App:
                 "Obscurité", "Bloquez la lumière, puis validez.", parent=self.root
             ):
                 return
-
-            noir = sum(
-                raw.astype(np.float32)
-                for raw in self.images(os.path.join(dossier, "dark"), n)
-            ) / n
+            
+            # Obscurité : toujours 1 seule image, quel que soit « Images par acquisition »
+            noir = next(iter(self.images(os.path.join(dossier, "dark"), 1))).astype(np.float32)
 
             if not messagebox.askokcancel(
                 "Référence",
@@ -1162,7 +1228,9 @@ class App:
                          if s_reg is not None else None)
                 parts = [v for v in (u_stat, u_cal, u_reg) if v is not None]
                 u = float(np.sqrt(sum(v**2 for v in parts))) if parts else None
-                pts_ang.append((a, nom, c, u))
+                pts_ang.append((a, nom, c, u,
+                                np.nan if u_stat is None else u_stat,
+                                float(np.hypot(u_cal or 0, u_reg or 0))))
 
                 valeur = formater(c, u)
 
@@ -1214,7 +1282,7 @@ class App:
 
         self.pts_angle, self.theorie = pts_ang, theorie
         self.log(f"Points coupure vs angle : {len(pts_ang)}")
-        self.tracer_angle()
+        lignes.extend(self.tracer_angle())
 
         self.fig_ang.savefig(os.path.join(dossier, "coupure_vs_angle.png"), dpi=150)
 
@@ -1311,16 +1379,44 @@ class App:
             ua = 0.5
         self.fig_ang.clear()
         ax = self.fig_ang.add_subplot(111)
+        bilan = []
 
-        for nom, couleur in (("montante", "tab:blue"), ("descendante", "tab:red")):
-            pts = sorted((a, c, 0 if u is None else u)
-                         for a, n, c, u in self.pts_angle if n == nom)
+        for nom, couleur, couleur_fit in (
+            ("montante", "tab:blue", "tab:green"),
+            ("descendante", "tab:red", "tab:purple"),
+        ):
+            pts = sorted((a, c, 0 if u is None else u, us, usys)
+                         for a, n, c, u, us, usys in self.pts_angle if n == nom)
             if not pts:
                 continue
-            a, c, u = (np.array(v) for v in zip(*pts))
-            ax.errorbar(a, c, xerr=ua, yerr=u, fmt="o", color=couleur,
-                        capsize=4, label=f"Coupure {nom}")
+            a, c, u, us, usys = (np.array(v, float) for v in zip(*pts))
+            ax.errorbar(a, c, xerr=ua, yerr=np.where(np.isfinite(us), us, 0),
+                        fmt="o", color=couleur, capsize=4, label=f"Coupure {nom}")
             ax.fill_between(a, c - u, c + u, color=couleur, alpha=0.12)
+
+            fit = ajuster_angle(a, c, us, ua, float(np.mean(usys)))
+            if fit is None:
+                bilan.append(f"Fit {nom} : impossible (≥ 3 angles requis).")
+                continue
+            l0, n = fit["p"]
+            tt = np.linspace(min(0, a.min()), a.max() * 1.05, 200)
+            equation = (
+                rf"$\lambda_c(\theta) = {l0:.1f}\,"
+                rf"\sqrt{{1-\sin^2\theta\,/\,{n:.2f}^2}}$ nm"
+                f"\n$n_{{eff}}$ = {n:.2f} ± {fit['u_n']:.2f}"
+            )
+            ax.plot(tt, modele_angle(tt, l0, n), "-", color=couleur_fit, lw=2,
+                    label=f"Fit {nom} :\n{equation}")
+            if fit["pondere"]:
+                qualite = f"χ²red = {fit['chi2r']:.2f} ({fit['dof']} ddl)"
+            else:
+                qualite = (f"poids égaux, incertitudes tirées des résidus "
+                           f"({fit['dof']} ddl), pas de répétabilité (1 image)")
+            bilan.append(
+                f"Fit {nom} : λ0 = {formater(l0, fit['u_l0'])} "
+                f"(±{fit['u_l0_stat']:.2g} nm du fit), "
+                f"n_eff = {n:.3f} ± {fit['u_n']:.3f}, {qualite}"
+            )
 
         if self.theorie is not None:
             nm, u_theo = self.theorie
@@ -1340,7 +1436,7 @@ class App:
             ax.legend(fontsize=8)
         self.fig_ang.tight_layout()
         self.canvas_ang.draw_idle()
-
+        return bilan
 
 if __name__ == "__main__":
     root = tk.Tk()
